@@ -5,8 +5,11 @@
 
 - 비밀번호를 맞히면 30일짜리 쿠키를 준다. 쿠키 값은 비밀번호로 만든 HMAC이라
   Vercel에서 비밀번호를 바꾸고 다시 배포하면 기존 쿠키는 모두 무효가 된다.
-- 비밀번호가 틀리면 1초 늦게 응답하고, 같은 IP에서 10분에 10번 넘게 틀리면 잠시 막는다.
-  (서버리스라 인스턴스마다 따로 세는 간이 제한이다. 비밀번호는 길게 정하는 것이 가장 확실하다.)
+- 비밀번호가 틀리면 1초 늦게 응답한다. 같은 IP(IPv6는 /64 대역)에서 3번 틀리면 그 IP는
+  12시간 동안 입장할 수 없다. 이미 입장 쿠키가 있는 브라우저는 영향이 없다.
+- 틀린 횟수와 차단 기록은 Upstash Redis(KV_REST_API_URL/TOKEN)에 저장해서 서버 인스턴스가
+  여러 개여도 함께 적용된다. IP 원문은 저장하지 않고 해시만 저장한다.
+  Redis가 연결되지 않았으면 인스턴스 메모리에 기록한다(서버가 새로 뜨면 초기화되는 약한 제한).
 """
 
 from __future__ import annotations
@@ -15,12 +18,17 @@ import asyncio
 import hashlib
 import hmac
 import html
+import logging
 import os
+import threading
 import time
+from datetime import datetime, timedelta
 from urllib.parse import parse_qs
 
 from fastapi import Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+
+from . import limits
 
 PASSWORD = os.environ.get("SAJU_ACCESS_PASSWORD", "")
 ENABLED = bool(PASSWORD)
@@ -28,9 +36,95 @@ COOKIE = "saju_access"
 MAX_AGE = 60 * 60 * 24 * 30
 OPEN_PATHS = {"/login", "/logout", "/favicon.ico"}
 
-_FAILS: dict[str, list[float]] = {}
-FAIL_WINDOW = 600
-FAIL_LIMIT = 10
+MAX_FAILS = 3
+BLOCK_SECONDS = 60 * 60 * 12
+log = logging.getLogger("saju.access")
+
+
+class _MemoryLock:
+    """Redis가 없을 때 쓰는 인스턴스 메모리 기록 (key -> (값, 만료 시각))."""
+
+    def __init__(self):
+        self.data: dict[str, tuple[int, float]] = {}
+        self.lock = threading.Lock()
+
+    def _get(self, key: str) -> tuple[int, float] | None:
+        item = self.data.get(key)
+        if item and item[1] <= time.time():
+            self.data.pop(key, None)
+            return None
+        return item
+
+    def pipeline(self, commands: list[list]) -> list:
+        out = []
+        with self.lock:
+            for cmd, key, *args in commands:
+                item = self._get(key)
+                if cmd == "INCR":
+                    n = (item[0] if item else 0) + 1
+                    self.data[key] = (n, item[1] if item else time.time() + BLOCK_SECONDS)
+                    out.append(n)
+                elif cmd == "EXPIRE":
+                    if item:
+                        self.data[key] = (item[0], time.time() + int(args[0]))
+                    out.append(1 if item else 0)
+                elif cmd == "SET":  # SET key value EX seconds
+                    self.data[key] = (int(args[0]), time.time() + int(args[2]))
+                    out.append("OK")
+                elif cmd == "TTL":
+                    out.append(int(item[1] - time.time()) if item else -2)
+                elif cmd == "DEL":
+                    out.append(1 if self.data.pop(key, None) else 0)
+                else:
+                    raise ValueError(cmd)
+        return out
+
+
+_memory = _MemoryLock()
+
+
+def _pipeline(commands: list[list]) -> list:
+    try:
+        return limits.store().pipeline(commands)
+    except limits.QuotaError:
+        # Redis 미설정 또는 일시 오류: 입장 자체가 막히지 않도록 메모리 기록으로 대신한다.
+        return _memory.pipeline(commands)
+
+
+def _keys(request: Request) -> tuple[str, str]:
+    h = hashlib.sha256(limits.ip_bucket(limits.client_ip(request)).encode()).hexdigest()[:20]
+    return f"saju:access:fail:{h}", f"saju:access:block:{h}"
+
+
+def _blocked_for(request: Request) -> int:
+    """차단 중이면 남은 초, 아니면 0."""
+    ttl = _pipeline([["TTL", _keys(request)[1]]])[0]
+    return int(ttl) if ttl and int(ttl) > 0 else 0
+
+
+def _record_fail(request: Request) -> int:
+    """틀린 횟수를 1 올리고, 3번째면 차단한다. 남은 기회를 돌려준다(0이면 방금 차단됨)."""
+    fail_key, block_key = _keys(request)
+    n = int(_pipeline([["INCR", fail_key], ["EXPIRE", fail_key, BLOCK_SECONDS]])[0])
+    if n >= MAX_FAILS:
+        _pipeline([["SET", block_key, 1, "EX", BLOCK_SECONDS], ["DEL", fail_key]])
+        log.warning("login blocked for 12h ip=%s", fail_key[-8:])
+        return 0
+    return MAX_FAILS - n
+
+
+def _clear_fails(request: Request) -> None:
+    _pipeline([["DEL", _keys(request)[0]]])
+
+
+def _block_message(seconds: int) -> str:
+    until = datetime.now(limits.SEOUL) + timedelta(seconds=seconds)
+    ampm = "오전" if until.hour < 12 else "오후"
+    hour = until.hour % 12 or 12
+    return (
+        f"비밀번호를 {MAX_FAILS}번 틀려서 이 인터넷 주소(IP)에서는 12시간 동안 입장할 수 없어요. "
+        f"{until.month}월 {until.day}일 {ampm} {hour}시 {until.minute:02d}분(한국 시간) 이후에 다시 시도해 주세요."
+    )
 
 
 def _token() -> str:
@@ -39,18 +133,6 @@ def _token() -> str:
 
 def _authed(request: Request) -> bool:
     return hmac.compare_digest(request.cookies.get(COOKIE, ""), _token())
-
-
-def _ip(request: Request) -> str:
-    fwd = request.headers.get("x-forwarded-for", "")
-    return fwd.split(",")[0].strip() if fwd else (request.client.host if request.client else "")
-
-
-def _too_many(ip: str) -> bool:
-    now = time.time()
-    recent = [t for t in _FAILS.get(ip, []) if now - t < FAIL_WINDOW]
-    _FAILS[ip] = recent
-    return len(recent) >= FAIL_LIMIT
 
 
 def _secure(request: Request) -> bool:
@@ -93,23 +175,27 @@ async def gate(request: Request, call_next):
         return resp
 
     if path == "/login":
+        blocked = _blocked_for(request)
         if request.method == "GET":
-            return RedirectResponse("/", status_code=303) if _authed(request) else login_page()
+            if _authed(request):
+                return RedirectResponse("/", status_code=303)
+            return login_page(_block_message(blocked), status=429) if blocked else login_page()
         if request.method != "POST":
             return login_page(status=405)
-        ip = _ip(request)
-        if _too_many(ip):
-            return login_page("시도가 너무 많아요. 10분 뒤에 다시 시도해 주세요.", status=429)
+        if blocked:
+            return login_page(_block_message(blocked), status=429)
         body = (await request.body())[:4096].decode("utf-8", "replace")
         given = parse_qs(body).get("password", [""])[0]
         if hmac.compare_digest(given.encode(), PASSWORD.encode()):
-            _FAILS.pop(ip, None)
+            _clear_fails(request)
             resp = RedirectResponse("/", status_code=303)
             resp.set_cookie(COOKIE, _token(), max_age=MAX_AGE, httponly=True, secure=_secure(request), samesite="lax")
             return resp
-        _FAILS.setdefault(ip, []).append(time.time())
+        left = _record_fail(request)
         await asyncio.sleep(1)
-        return login_page("비밀번호가 맞지 않아요.", status=401)
+        if left == 0:
+            return login_page(_block_message(BLOCK_SECONDS), status=429)
+        return login_page(f"비밀번호가 맞지 않아요. {left}번 더 틀리면 12시간 동안 입장할 수 없어요.", status=401)
 
     if path in OPEN_PATHS or _authed(request):
         return await call_next(request)
